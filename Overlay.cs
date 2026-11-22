@@ -35,14 +35,16 @@ sealed class BarItem
 {
     public ItemKind Kind;
     public string Key = "";
+    /// <summary>0 left actions, 1 running games, 2 other games and +, 3 right actions.</summary>
     public int Group;
     public GameModel? Game;
     public Grid Root = null!;
     public Border Face = null!;
     public Border? Ring;
-    public Border? Dot;
     public FrameworkElement? Glyph;
     public readonly ScaleTransform Scale = new(1, 1);
+    /// <summary>Game tiles: final x in the games strip (the tile may still be sliding there).</summary>
+    public double Left;
 }
 
 sealed class MItem
@@ -93,6 +95,24 @@ sealed class PadState
 public sealed class Overlay : Window
 {
     const double Tile = 72;
+    /// <summary>A tile plus its 8px margins on either side.</summary>
+    const double Slot = Tile + 16;
+    /// <summary>The divider between running and other games, spaced like the separators between groups.</summary>
+    const double DividerSlot = 21;
+
+    static readonly Duration MoveTime = TimeSpan.FromMilliseconds(400);
+
+    /// <summary>
+    /// Easing for tiles changing section: quick, then overshooting by about 11% of <paramref name="distance"/>
+    /// before settling, but by at least ~5px so that even the divider's narrow gap visibly springs open.
+    /// </summary>
+    static IEasingFunction Bounce(double distance)
+    {
+        // BackEase (ease-out) overshoots ~11% at amplitude 0.45 and ~24% at 0.72, roughly linearly in between.
+        double overshoot = Math.Max(0.11, 5 / Math.Max(1, Math.Abs(distance)));
+        double amplitude = Math.Min(0.75, 0.45 + (overshoot - 0.11) * 2.1);
+        return new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = amplitude };
+    }
 
     readonly Hub _hub;
     IntPtr _hwnd;
@@ -100,11 +120,16 @@ public sealed class Overlay : Window
     readonly Grid _root = new();
     readonly Border _shell = new();
     readonly TranslateTransform _shellShift = new();
-    readonly StackPanel _left = H(), _games = H(), _right = H();
+    readonly StackPanel _left = H(), _right = H();
+    /// <summary>Game tiles are placed by hand so they can slide between the running and other sections.</summary>
+    readonly Canvas _games = new() { Height = Tile };
+    readonly Border _divider = Sep();
+    readonly ScaleTransform _dividerScale = new(1, 0);
+    bool _dividerShown;
     readonly ScrollViewer _gamesScroll = new()
     {
         HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
-        MaxWidth = 8 * (Tile + 16) + 8, Focusable = false,
+        MaxWidth = 8 * Slot + 8 + DividerSlot, Focusable = false,
     };
     readonly Canvas _layer = new();
     readonly Border _toast = new();
@@ -121,6 +146,7 @@ public sealed class Overlay : Window
     int _menuFocus = -1;
     bool _menuTouched;
     Border? _menuView;
+    ScaleTransform? _menuScale;
     StackPanel? _menuList;
     TextBlock? _menuStatus;
     FrameworkElement? _menuSpinner;
@@ -206,6 +232,13 @@ public sealed class Overlay : Window
         row.Children.Add(Sep());
         _gamesScroll.Content = _games;
         row.Children.Add(_gamesScroll);
+
+        _divider.Margin = new Thickness((DividerSlot - 1) / 2, 0, (DividerSlot - 1) / 2, 0);
+        _divider.Opacity = 0;
+        _divider.IsHitTestVisible = false;
+        _divider.RenderTransform = _dividerScale;
+        _divider.RenderTransformOrigin = new Point(0.5, 0.5);
+        Canvas.SetTop(_divider, (Tile - _divider.Height) / 2);
         row.Children.Add(Sep());
         row.Children.Add(_right);
 
@@ -245,11 +278,12 @@ public sealed class Overlay : Window
 
     public void ShowToast(string msg) => Toast(msg);
 
-    void Toast(string msg)
+    void Toast(string msg, double seconds = 2.8)
     {
         _toastText.Text = msg;
         Ui.Anim(_toast, OpacityProperty, 1, 150);
         _toastTimer.Stop();
+        _toastTimer.Interval = TimeSpan.FromSeconds(seconds);
         _toastTimer.Start();
     }
 
@@ -522,23 +556,42 @@ public sealed class Overlay : Window
 
     BarItem? Cur => _focus >= 0 && _focus < _items.Count ? _items[_focus] : null;
 
+    /// <summary>Changes whenever a game is pinned, unpinned, reordered, starts or stops.</summary>
+    static string Sig(List<GameModel> models) => string.Join("|", models.Select(m => (m.Window != null ? "*" : "") + m.Key));
+
+    HashSet<string> RunningPinned() => _items.Where(i => i.Group == 1 && i.Game?.Pinned != null).Select(i => i.Key).ToHashSet();
+
     void Rebuild(bool initial)
     {
         string? keep = initial ? null : Cur?.Key;
+        // Where each game tile is now (or was when the bar was last shown), so the new layout can slide from there.
+        var from = new Dictionary<string, (double left, int group)>();
+        foreach (var old in _items)
+            if (old.Group is 1 or 2) from[old.Key] = (Canvas.GetLeft(old.Root), old.Group);
+        var wasRunning = RunningPinned();
+
         var models = BuildModels();
-        _sig = string.Join("|", models.Select(m => m.Key));
+        _sig = Sig(models);
 
         _left.Children.Clear(); _games.Children.Clear(); _right.Children.Clear();
+        _games.Children.Add(_divider);
         _items = new List<BarItem>();
 
-        Add(_left, MakeAction(ItemKind.Minimize, "act:min", "", 0));
+        Add(_left, MakeAction(ItemKind.Minimize, "act:min", "\uE921", 0));
         Add(_left, MakeAction(ItemKind.Blackout, "act:blackout", "\uE708", 0));
-        Add(_left, MakeAction(ItemKind.Settings, "act:set", "", 0));
-        foreach (var m in models) Add(_games, MakeGame(m));
+        Add(_left, MakeAction(ItemKind.Settings, "act:set", "\uE713", 0));
+        // Running games get their own section at the start of the games, split off by a divider.
+        foreach (var m in models.Where(m => m.Window != null)) Add(_games, MakeGame(m, 1));
+        foreach (var m in models.Where(m => m.Window == null)) Add(_games, MakeGame(m, 2));
         Add(_games, MakeAdd());
-        Add(_right, MakeAction(ItemKind.Bluetooth, "act:bt", "", 2));
-        Add(_right, MakeAction(ItemKind.Volume, "act:audio", "\uE767", 2));
-        Add(_right, MakeAction(ItemKind.Wifi, "act:wifi", "", 2));
+        Add(_right, MakeAction(ItemKind.Bluetooth, "act:bt", "\uE702", 3));
+        Add(_right, MakeAction(ItemKind.Volume, "act:audio", "\uE767", 3));
+        Add(_right, MakeAction(ItemKind.Wifi, "act:wifi", "\uE701", 3));
+
+        // While the bar is open every change animates. When it opens, a game that started or stopped since it was
+        // last shown slides into its new section just after the bar appears, so the move can be seen.
+        bool moved = !wasRunning.SetEquals(RunningPinned());
+        LayoutGames(from.Count > 0 && (!initial || moved) ? from : null, initial ? 180 : 0);
 
         int idx = -1;
         if (keep != null) idx = _items.FindIndex(i => i.Key == keep);
@@ -546,10 +599,93 @@ public sealed class Overlay : Window
             idx = _items.FindIndex(i => i.Game?.Window?.Hwnd == _current.Hwnd);
         if (idx < 0) idx = _items.FindIndex(i => i.Kind == ItemKind.Game);
         if (idx < 0) idx = _items.FindIndex(i => i.Kind == ItemKind.Add);
+        bool sameTile = keep != null && idx >= 0 && _items[idx].Key == keep;
         _focus = -1;
-        SetFocus(idx, animate: !initial);
+        SetFocus(idx, animate: !initial && !sameTile); // the focused tile keeps its ring while it slides
         UpdateMinimizeState();
-        if (_menu != null) PositionMenu();
+        if (_menu != null) PositionMenu(animate: true);
+    }
+
+    /// <summary>
+    /// Places the game tiles: running games, the divider (only while something runs), the other games, then +.
+    /// With <paramref name="from"/> (each tile's previous x and section, by key) tiles slide from there and the
+    /// strip resizes with the same overshoot, so the divider opening or closing reads as a game changing section.
+    /// </summary>
+    void LayoutGames(Dictionary<string, (double left, int group)>? from, int delayMs)
+    {
+        var delay = TimeSpan.FromMilliseconds(delayMs);
+        var fade = new Duration(TimeSpan.FromMilliseconds(180));
+        var smooth = new CubicEase { EasingMode = EasingMode.EaseOut };
+        double x = 0;
+
+        void Place(BarItem it)
+        {
+            it.Left = x;
+            x += Slot;
+            if (from == null) { Canvas.SetLeft(it.Root, it.Left); return; }
+            if (from.TryGetValue(it.Key, out var old) && !double.IsNaN(old.left))
+            {
+                if (Math.Abs(old.left - it.Left) < 0.5) { Canvas.SetLeft(it.Root, it.Left); return; }
+                if (old.group != it.Group) Panel.SetZIndex(it.Root, 1); // the tile changing section passes over the others
+                Tween(it.Root, Canvas.LeftProperty, it.Left, MoveTime, Bounce(it.Left - old.left), delay, start: old.left);
+            }
+            else
+            {
+                Canvas.SetLeft(it.Root, it.Left);
+                Tween(it.Root, OpacityProperty, 1, fade, smooth, delay, start: 0);
+            }
+        }
+
+        var running = _items.Where(i => i.Group == 1).ToList();
+        foreach (var it in running) Place(it);
+        double dividerX = x;
+        bool showDivider = running.Count > 0;
+        if (showDivider) x += DividerSlot;
+        foreach (var it in _items.Where(i => i.Group == 2)) Place(it);
+
+        double width = _games.Width;
+        if (from != null && !double.IsNaN(width) && Math.Abs(width - x) >= 0.5) Tween(_games, WidthProperty, x, MoveTime, Bounce(x - width), delay);
+        else { _games.BeginAnimation(WidthProperty, null); _games.Width = x; }
+
+        if (from == null)
+        {
+            _divider.BeginAnimation(Canvas.LeftProperty, null);
+            _divider.BeginAnimation(OpacityProperty, null);
+            _dividerScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            Canvas.SetLeft(_divider, dividerX);
+            _divider.Opacity = showDivider ? 1 : 0;
+            _dividerScale.ScaleY = showDivider ? 1 : 0;
+        }
+        else if (showDivider && _dividerShown)
+            Tween(_divider, Canvas.LeftProperty, dividerX, MoveTime, Bounce(dividerX - Canvas.GetLeft(_divider)), delay); // slides along with the tiles
+        else if (showDivider)
+        {
+            // Grows out of the middle of the opening gap.
+            _divider.BeginAnimation(Canvas.LeftProperty, null);
+            Canvas.SetLeft(_divider, dividerX);
+            Tween(_divider, OpacityProperty, 1, fade, smooth, delay, start: 0);
+            Tween(_dividerScale, ScaleTransform.ScaleYProperty, 1, MoveTime, new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.6 }, delay, start: 0);
+        }
+        else if (_dividerShown)
+        {
+            // Shrinks away as the gap closes over it.
+            Tween(_divider, OpacityProperty, 0, fade, smooth, delay);
+            Tween(_dividerScale, ScaleTransform.ScaleYProperty, 0, fade, smooth, delay);
+        }
+        _dividerShown = showDivider;
+    }
+
+    /// <summary>
+    /// Animates <paramref name="dp"/> to <paramref name="to"/>, starting from <paramref name="start"/> or from what is
+    /// on screen now, so an interrupted move carries on smoothly. The start value also holds during <paramref name="delay"/>.
+    /// </summary>
+    static void Tween(IAnimatable target, DependencyProperty dp, double to, Duration time, IEasingFunction ease, TimeSpan delay, double? start = null)
+    {
+        var obj = (DependencyObject)target;
+        double from = start ?? (double)obj.GetValue(dp);
+        target.BeginAnimation(dp, null);
+        obj.SetValue(dp, from);
+        target.BeginAnimation(dp, new DoubleAnimation(to, time) { EasingFunction = ease, BeginTime = delay });
     }
 
     void Add(Panel p, BarItem it)
@@ -604,9 +740,9 @@ public sealed class Overlay : Window
         return it;
     }
 
-    BarItem MakeGame(GameModel m)
+    BarItem MakeGame(GameModel m, int group)
     {
-        var it = new BarItem { Kind = ItemKind.Game, Key = m.Key, Group = 1, Game = m };
+        var it = new BarItem { Kind = ItemKind.Game, Key = m.Key, Group = group, Game = m };
         it.Face = new Border { Width = Tile, Height = Tile, CornerRadius = new CornerRadius(10), BorderBrush = Ui.B(0x22FFFFFF), BorderThickness = new Thickness(1) };
         // Solid square shortcut icons (Apex, Outlast...) fill the whole tile, like on the desktop.
         var prepared = m.Icon != null ? IconTools.Prepare(m.Icon) : default;
@@ -624,36 +760,25 @@ public sealed class Overlay : Window
             if (m.Icon != null)
                 it.Face.Child = new Image { Source = m.Icon, Width = 42, Height = 42, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
             else
-                it.Face.Child = Ui.Glyph("", 28, Ui.Fg);
+                it.Face.Child = Ui.Glyph("\uE7FC", 28, Ui.Fg);
             RenderOptions.SetBitmapScalingMode(it.Face.Child, BitmapScalingMode.HighQuality);
         }
         it.Ring = FocusRing();
-        // Running indicator: glowing white dot in the tile's bottom-left corner.
-        it.Dot = new Border
-        {
-            Width = 10, Height = 10, CornerRadius = new CornerRadius(5), Background = Brushes.White,
-            BorderBrush = Ui.B(0x66000000), BorderThickness = new Thickness(1),
-            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(7, 0, 0, 7),
-            Effect = new DropShadowEffect { BlurRadius = 12, ShadowDepth = 0, Color = Colors.White, Opacity = 1 },
-            IsHitTestVisible = false,
-            Visibility = m.Window != null ? Visibility.Visible : Visibility.Hidden,
-        };
         it.Root = TileRoot(it);
         it.Root.Children.Add(it.Ring);
         it.Root.Children.Add(it.Face);
-        it.Root.Children.Add(it.Dot);
         return it;
     }
 
     BarItem MakeAdd()
     {
-        var it = new BarItem { Kind = ItemKind.Add, Key = "act:add", Group = 1 };
+        var it = new BarItem { Kind = ItemKind.Add, Key = "act:add", Group = 2 };
         var g = new Grid();
         g.Children.Add(new System.Windows.Shapes.Rectangle
         {
             RadiusX = 10, RadiusY = 10, Stroke = Ui.B(0x66FFFFFF), StrokeThickness = 1.5, StrokeDashArray = new DoubleCollection { 4, 3 },
         });
-        g.Children.Add(Ui.Glyph("", 24, Ui.Fg));
+        g.Children.Add(Ui.Glyph("\uE710", 24, Ui.Fg));
         it.Face = new Border { Width = Tile, Height = Tile, CornerRadius = new CornerRadius(10), Background = Ui.B(0xFF2E2F31), Child = g };
         it.Ring = FocusRing();
         it.Root = TileRoot(it);
@@ -700,12 +825,12 @@ public sealed class Overlay : Window
 
     void EnsureVisible(BarItem it)
     {
-        if (it.Group != 1) return;
+        if (it.Group is not (1 or 2)) return;
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
         {
             if (!_games.IsAncestorOf(it.Root)) return;
-            var p = it.Root.TransformToAncestor(_games).Transform(new Point(0, 0));
-            double left = p.X + _games.Margin.Left - 14, right = p.X + _games.Margin.Left + it.Root.ActualWidth + 14;
+            double x = it.Left + it.Root.Margin.Left; // where the tile ends up, even mid-slide
+            double left = x + _games.Margin.Left - 14, right = x + _games.Margin.Left + it.Root.ActualWidth + 14;
             double off = _gamesScroll.HorizontalOffset, vw = _gamesScroll.ViewportWidth;
             if (left < off) _gamesScroll.ScrollToHorizontalOffset(left);
             else if (right > off + vw) _gamesScroll.ScrollToHorizontalOffset(right - vw);
@@ -722,17 +847,15 @@ public sealed class Overlay : Window
     {
         if (_current != null && !Native.IsWindow(_current.Hwnd)) { _current = null; UpdateMinimizeState(); }
         var models = BuildModels();
-        var sig = string.Join("|", models.Select(m => m.Key));
-        if (sig == _sig)
+        if (Sig(models) == _sig)
         {
             foreach (var m in models)
             {
                 var it = _items.FirstOrDefault(i => i.Key == m.Key);
-                if (it == null) continue;
-                it.Game = m;
-                if (it.Dot != null) it.Dot.Visibility = m.Window != null ? Visibility.Visible : Visibility.Hidden;
+                if (it != null) it.Game = m;
             }
         }
+        // A game started or stopped: it slides into its section (once any open menu is closed).
         else if (_menu == null && _pad == null) Rebuild(false);
     }
 
@@ -746,9 +869,13 @@ public sealed class Overlay : Window
             case PadButton.LB:
             case PadButton.RB:
                 if (it == null) break;
-                int target = Math.Clamp(it.Group + (b == PadButton.LB ? -1 : 1), 0, 2);
-                int i = _items.FindIndex(x => x.Group == target);
-                if (i >= 0) SetFocus(i);
+                // Jump to the start of the previous/next section that has anything in it.
+                int step = b == PadButton.LB ? -1 : 1;
+                for (int g = it.Group + step; g >= 0 && g <= 3; g += step)
+                {
+                    int i = _items.FindIndex(x => x.Group == g);
+                    if (i >= 0) { SetFocus(i); break; }
+                }
                 break;
             case PadButton.A: if (it != null) Activate(it); break;
             case PadButton.B: Dismiss(true); break;
@@ -778,14 +905,23 @@ public sealed class Overlay : Window
         }
     }
 
-    void Options(BarItem it)
+    void Options(BarItem it, bool instant = false)
     {
-        switch (it.Kind)
-        {
-            case ItemKind.Game: OpenMenu(GameMenu(it)); break;
-            case ItemKind.Settings: case ItemKind.Bluetooth: case ItemKind.Volume: case ItemKind.Wifi: Activate(it); break;
-        }
+        if (MenuFor(it) is { } m) OpenMenu(m, instant);
     }
+
+    /// <summary>The menu a tile opens: a game's options, or the menu of a settings/status tile. Null for the rest.</summary>
+    DropMenu? MenuFor(BarItem it) => it.Kind switch
+    {
+        ItemKind.Game => GameMenu(it),
+        ItemKind.Settings => SettingsMenu(it),
+        ItemKind.Bluetooth => BtMenu(it),
+        ItemKind.Volume => AudioMenu(it),
+        ItemKind.Wifi => WifiMenu(it),
+        _ => null,
+    };
+
+    static bool HasMenu(BarItem it) => it.Kind is ItemKind.Game or ItemKind.Settings or ItemKind.Bluetooth or ItemKind.Volume or ItemKind.Wifi;
 
     // ───────────────────────────── game actions ─────────────────────────────
 
@@ -816,7 +952,9 @@ public sealed class Overlay : Window
         Toast(ok ? $"{name} minimized. Select it to jump back in." : $"Couldn't minimize {name}. If it runs as administrator, Tungsten needs to as well.");
     }
 
-    async void ActivateGame(GameModel m)
+    async void ActivateGame(GameModel m) => await ActivateGameAsync(m);
+
+    async Task ActivateGameAsync(GameModel m)
     {
         if (m.Window != null)
         {
@@ -903,14 +1041,95 @@ public sealed class Overlay : Window
         }
     }
 
+    bool IsRunning(GameEntry e) => _items.Any(x => x.Game?.Pinned?.Entry == e && x.Group == 1);
+
+    /// <summary>
+    /// Config index of the nearest pinned game on that side in the same section (running or not), or -1.
+    /// Games only reorder within their section, so that is the tile they visibly swap with.
+    /// </summary>
+    int SectionNeighbour(GameEntry e, int dir)
+    {
+        var list = _hub.Config.Games;
+        int i = list.IndexOf(e);
+        if (i < 0) return -1;
+        bool running = IsRunning(e);
+        for (int j = i + dir; j >= 0 && j < list.Count; j += dir)
+            if (IsRunning(list[j]) == running) return j;
+        return -1;
+    }
+
     void MoveGame(GameEntry e, int dir)
     {
         var list = _hub.Config.Games;
-        int i = list.IndexOf(e), j = i + dir;
-        if (i < 0 || j < 0 || j >= list.Count) return;
+        int i = list.IndexOf(e), j = SectionNeighbour(e, dir);
+        if (i < 0 || j < 0) return;
         (list[i], list[j]) = (list[j], list[i]);
         _hub.SaveConfig();
         Rebuild(false);
+    }
+
+    /// <summary>
+    /// Games found putting themselves back on the monitor set in their own settings, by exe (or name), this session.
+    /// GTA V does it whenever it has focus, so no move from outside can stick; the menu then says so instead.
+    /// </summary>
+    static readonly HashSet<string> _keepsMonitor = new(StringComparer.OrdinalIgnoreCase);
+
+    static string MonitorKey(GameModel g, WinInfo w) => w.Exe ?? g.Name;
+
+    static string KeepsMonitorMessage(GameModel g, WinInfo w) =>
+        g.Name.Contains("Grand Theft Auto", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(w.Exe ?? "").StartsWith("GTA5", StringComparison.OrdinalIgnoreCase)
+            ? $"{g.Name} keeps itself on the monitor set in its own settings. To move it, change Settings > Graphics > Output Monitor in the game."
+            : $"{g.Name} keeps itself on the monitor set in its own settings. To move it, change the monitor in the game's display settings.";
+
+    /// <summary>
+    /// Sends a running game to the next display (with two, the other one, and back again next time),
+    /// then brings it to the front there and closes the guide.
+    /// </summary>
+    async void MoveToOtherMonitor(GameModel g)
+    {
+        var w = g.Window;
+        if (w == null) return;
+        var h = w.Hwnd;
+        if (_keepsMonitor.Contains(MonitorKey(g, w))) { Toast(KeepsMonitorMessage(g, w), 6); return; }
+        var pair = Native.OtherMonitor(h);
+        if (pair == null) { Toast("Only one monitor is connected"); return; }
+        var (src, dst) = pair.Value;
+        // Off the UI thread: moving another process's window waits for that process to respond.
+        Task<bool> Move() => Task.Run(() =>
+        {
+            try { return Native.MoveToMonitor(h, src, dst); }
+            catch (Exception e) { Program.Log("Move to monitor: " + e.Message); return false; }
+        });
+        bool ok = await Move();
+        Program.Log($"Move '{g.Name}' to monitor at {dst.Bounds.Left},{dst.Bounds.Top}: {(ok ? "ok" : "failed")}");
+        if (!ok)
+        {
+            if (!IsOpen) return;
+            bool admin = !Elevation.IsElevated && Elevation.IsProcessElevated(w.Pid);
+            Toast(admin ? $"Couldn't move {g.Name} - it runs as administrator, so turn on Admin mode in Settings"
+                        : $"Couldn't move {g.Name}. If it uses exclusive fullscreen, switch it to borderless or windowed.");
+            return;
+        }
+
+        // Bring it to the front there. Some games then put themselves straight back on the monitor in their own
+        // settings when they get focus (GTA V within ~50 ms), so check it stayed, and if not move it once more now
+        // that it has focus, for those that only do it as they're activated.
+        await ActivateGameAsync(g);
+        for (int attempt = 1; ; attempt++)
+        {
+            await Task.Delay(400);
+            if (!Native.IsWindow(h) || Native.MonitorFromWindow(h, 2) != src.Handle) return; // it stayed (or has gone)
+            if (attempt == 2) break;
+            Program.Log($"'{g.Name}' moved itself back when focused - moving it again");
+            await Move();
+        }
+        Program.Log($"'{g.Name}' keeps itself on its own monitor setting - not moving it again this session");
+        _keepsMonitor.Add(MonitorKey(g, w));
+        // The guide closed as the game came to the front, and Windows holds back notifications over fullscreen games,
+        // so open the guide again to say why, unless you've gone to something else meanwhile.
+        if (IsOpen || Native.GetForegroundWindow() != h) return;
+        Open();
+        Toast(KeepsMonitorMessage(g, w), 6);
     }
 
     void Unpin(GameEntry e)
@@ -955,15 +1174,15 @@ public sealed class Overlay : Window
             var c = _hub.Config;
             return new List<MItem>
             {
-                new() { Key = "close", Glyph = "", Label = cur != null ? $"Close {cn}" : "Close game", Enabled = cur != null, A = () => CloseApp(cur!, cn, false) },
-                new() { Key = "kill", Glyph = "", Label = cur != null ? $"Force quit {cn}" : "Force quit game", Enabled = cur != null, A = () => CloseApp(cur!, cn, true) },
+                new() { Key = "close", Glyph = "\uE711", Label = cur != null ? $"Close {cn}" : "Close game", Enabled = cur != null, A = () => CloseApp(cur!, cn, false) },
+                new() { Key = "kill", Glyph = "\uE7BA", Label = cur != null ? $"Force quit {cn}" : "Force quit game", Enabled = cur != null, A = () => CloseApp(cur!, cn, true) },
                 new() { Key = "h", Header = true, Label = "Tungsten" },
-                new() { Key = "startup", Glyph = "", Label = "Start with Windows", Detail = c.StartWithWindows ? "On" : "Off", KeepOpen = true, A = () => _hub.SetStartup(!c.StartWithWindows) },
-                new() { Key = "guard", Glyph = "", Label = "Block Windows controller bar", Detail = c.BlockGameBar ? "On" : "Off", KeepOpen = true, A = () => _hub.SetBlockGameBar(!c.BlockGameBar) },
-                new() { Key = "admin", Glyph = "", Label = "Admin mode", Detail = Elevation.IsElevated ? "On" : "Off", A = () => { Dismiss(false); _hub.SetAdminMode(!Elevation.IsElevated); } },
-                new() { Key = "test", Glyph = "", Label = "Controller test", A = () => { Dismiss(false); _hub.ShowTest(); } },
-                new() { Key = "ws", Glyph = "", Label = "Windows Settings", A = () => { Dismiss(false); Shell("ms-settings:"); } },
-                new() { Key = "quit", Glyph = "", Label = "Quit Tungsten", A = () => { Dismiss(true); _hub.Quit(); } },
+                new() { Key = "startup", Glyph = "\uE823", Label = "Start with Windows", Detail = c.StartWithWindows ? "On" : "Off", KeepOpen = true, A = () => _hub.SetStartup(!c.StartWithWindows) },
+                new() { Key = "guard", Glyph = "\uE72E", Label = "Block Windows controller bar", Detail = c.BlockGameBar ? "On" : "Off", KeepOpen = true, A = () => _hub.SetBlockGameBar(!c.BlockGameBar) },
+                new() { Key = "admin", Glyph = "\uE7EF", Label = "Admin mode", Detail = Elevation.IsElevated ? "On" : "Off", A = () => { Dismiss(false); _hub.SetAdminMode(!Elevation.IsElevated); } },
+                new() { Key = "test", Glyph = "\uE7FC", Label = "Controller test", A = () => { Dismiss(false); _hub.ShowTest(); } },
+                new() { Key = "ws", Glyph = "\uE713", Label = "Windows Settings", A = () => { Dismiss(false); Shell("ms-settings:"); } },
+                new() { Key = "quit", Glyph = "\uE7E8", Label = "Quit Tungsten", A = () => { Dismiss(true); _hub.Quit(); } },
             };
         },
     };
@@ -979,28 +1198,40 @@ public sealed class Overlay : Window
                 var g = _items.FirstOrDefault(i => i.Key == key)?.Game ?? anchor.Game!;
                 var l = new List<MItem>();
                 var w = g.Window;
+                // Directly under Play / Switch to. Only a running game has a window to move.
+                var monitor = new MItem
+                {
+                    Key = "monitor", Glyph = "\uEBC6", Label = "Move to other monitor",
+                    Enabled = w != null && Native.Monitors().Count > 1, A = () => MoveToOtherMonitor(g),
+                    // A game that keeps itself on its own monitor setting: picking it explains rather than flickers.
+                    Detail = w != null && _keepsMonitor.Contains(MonitorKey(g, w)) ? "Set in game" : "",
+                };
                 if (w != null)
                 {
-                    l.Add(new MItem { Key = "resume", Glyph = "", Label = w.Minimized ? "Resume" : "Switch to", A = () => ActivateGame(g) });
+                    l.Add(new MItem { Key = "resume", Glyph = "\uE768", Label = w.Minimized ? "Resume" : "Switch to", A = () => ActivateGame(g) });
+                    l.Add(monitor);
                     if (!w.Minimized) l.Add(new MItem { Key = "min", Glyph = MinimizeGlyph, Label = "Minimize", A = () => MinimizeWindow(w, g.Name) });
                 }
-                else if (g.Pinned != null) l.Add(new MItem { Key = "play", Glyph = "", Label = "Play", A = () => Launch(g.Pinned.Entry) });
+                else if (g.Pinned != null)
+                {
+                    l.Add(new MItem { Key = "play", Glyph = "\uE768", Label = "Play", A = () => Launch(g.Pinned.Entry) });
+                    l.Add(monitor);
+                }
 
                 if (g.Pinned != null)
                 {
                     var e = g.Pinned.Entry;
-                    int idx = _hub.Config.Games.IndexOf(e);
-                    l.Add(new MItem { Key = "left", Glyph = "", Label = "Move left", Enabled = idx > 0, KeepOpen = true, A = () => MoveGame(e, -1) });
-                    l.Add(new MItem { Key = "right", Glyph = "", Label = "Move right", Enabled = idx < _hub.Config.Games.Count - 1, KeepOpen = true, A = () => MoveGame(e, 1) });
-                    l.Add(new MItem { Key = "folder", Glyph = "", Label = "Show file location", A = () => { Dismiss(false); try { Elevation.Shell("explorer.exe", $"/select,\"{e.Path}\""); } catch { } } });
-                    l.Add(new MItem { Key = "unpin", Glyph = "", Label = "Unpin from bar", A = () => Unpin(e) });
+                    l.Add(new MItem { Key = "left", Glyph = "\uE76B", Label = "Move left", Enabled = SectionNeighbour(e, -1) >= 0, KeepOpen = true, A = () => MoveGame(e, -1) });
+                    l.Add(new MItem { Key = "right", Glyph = "\uE76C", Label = "Move right", Enabled = SectionNeighbour(e, 1) >= 0, KeepOpen = true, A = () => MoveGame(e, 1) });
+                    l.Add(new MItem { Key = "folder", Glyph = "\uE838", Label = "Show file location", A = () => { Dismiss(false); try { Elevation.Shell("explorer.exe", $"/select,\"{e.Path}\""); } catch { } } });
+                    l.Add(new MItem { Key = "unpin", Glyph = "\uE77A", Label = "Unpin from bar", A = () => Unpin(e) });
                 }
-                else l.Add(new MItem { Key = "pin", Glyph = "", Label = "Pin to bar", A = () => Pin(g) });
+                else l.Add(new MItem { Key = "pin", Glyph = "\uE718", Label = "Pin to bar", A = () => Pin(g) });
 
                 if (w != null)
                 {
-                    l.Add(new MItem { Key = "close", Glyph = "", Label = "Close game", A = () => CloseApp(w, g.Name, false) });
-                    l.Add(new MItem { Key = "kill", Glyph = "", Label = "Force quit", A = () => CloseApp(w, g.Name, true) });
+                    l.Add(new MItem { Key = "close", Glyph = "\uE711", Label = "Close game", A = () => CloseApp(w, g.Name, false) });
+                    l.Add(new MItem { Key = "kill", Glyph = "\uE7BA", Label = "Force quit", A = () => CloseApp(w, g.Name, true) });
                 }
                 return l;
             },
@@ -1022,13 +1253,13 @@ public sealed class Overlay : Window
     static string BtGlyph(BtDevice d)
     {
         var n = d.Name.ToLowerInvariant();
-        if (n.Contains("controller") || n.Contains("gamepad") || n.Contains("xbox") || n.Contains("8bitdo") || n.Contains("dualsense") || n.Contains("dualshock")) return "";
-        if (n.Contains("mouse") || n.Contains("viper") || n.Contains("mx ")) return "";
-        if (n.Contains("keyboard") || n.Contains("keys")) return "";
-        if (n.Contains("airpods") || n.Contains("buds") || n.Contains("headphone") || n.Contains("headset") || n.Contains("wh-") || n.Contains("wf-") || d.Major == 4) return "";
-        if (d.Major == 2 || n.Contains("iphone") || n.Contains("phone") || n.Contains("galaxy") || n.Contains("pixel")) return "";
-        if (d.Major == 1) return "";
-        return "";
+        if (n.Contains("controller") || n.Contains("gamepad") || n.Contains("xbox") || n.Contains("8bitdo") || n.Contains("dualsense") || n.Contains("dualshock")) return "\uE7FC";
+        if (n.Contains("mouse") || n.Contains("viper") || n.Contains("mx ")) return "\uE962";
+        if (n.Contains("keyboard") || n.Contains("keys")) return "\uE765";
+        if (n.Contains("airpods") || n.Contains("buds") || n.Contains("headphone") || n.Contains("headset") || n.Contains("wh-") || n.Contains("wf-") || d.Major == 4) return "\uE7F6";
+        if (d.Major == 2 || n.Contains("iphone") || n.Contains("phone") || n.Contains("galaxy") || n.Contains("pixel")) return "\uE8EA";
+        if (d.Major == 1) return "\uE7F8";
+        return "\uE702";
     }
 
     List<MItem> BuildBt()
@@ -1036,7 +1267,7 @@ public sealed class Overlay : Window
         var bt = _hub.Bt;
         var l = new List<MItem>
         {
-            new() { Key = "radio", Glyph = "", Label = "Bluetooth", Detail = bt.RadioOn switch { true => "On", false => "Off", _ => "" }, Enabled = bt.HasRadio, KeepOpen = true, A = bt.ToggleRadio },
+            new() { Key = "radio", Glyph = "\uE702", Label = "Bluetooth", Detail = bt.RadioOn switch { true => "On", false => "Off", _ => "" }, Enabled = bt.HasRadio, KeepOpen = true, A = bt.ToggleRadio },
         };
         if (bt.RadioOn != false)
         {
@@ -1053,10 +1284,10 @@ public sealed class Overlay : Window
                 l.AddRange(paired.Select(BtItem));
             }
             l.Add(new MItem { Key = "h2", Header = true, Label = "Nearby" });
-            if (avail.Count == 0) l.Add(new MItem { Key = "none", Glyph = "", Label = "Looking for devices…", Enabled = false });
+            if (avail.Count == 0) l.Add(new MItem { Key = "none", Glyph = "\uE895", Label = "Looking for devices…", Enabled = false });
             else l.AddRange(avail.Select(BtItem));
         }
-        l.Add(new MItem { Key = "more", Glyph = "", Label = "More Bluetooth settings", A = () => { Dismiss(false); Shell("ms-settings:bluetooth"); } });
+        l.Add(new MItem { Key = "more", Glyph = "\uE713", Label = "More Bluetooth settings", A = () => { Dismiss(false); Shell("ms-settings:bluetooth"); } });
         return l;
     }
 
@@ -1182,12 +1413,12 @@ public sealed class Overlay : Window
         var w = _hub.Wifi;
         var l = new List<MItem>
         {
-            new() { Key = "radio", Glyph = "", Label = "Wi-Fi", Detail = w.RadioOn switch { true => "On", false => "Off", _ => "" }, Enabled = w.HasRadio, KeepOpen = true, A = w.ToggleRadio },
+            new() { Key = "radio", Glyph = "\uE701", Label = "Wi-Fi", Detail = w.RadioOn switch { true => "On", false => "Off", _ => "" }, Enabled = w.HasRadio, KeepOpen = true, A = w.ToggleRadio },
         };
         if (w.RadioOn != false)
         {
             if (w.Networks.Count == 0)
-                l.Add(new MItem { Key = "none", Glyph = "", Label = "Looking for networks…", Enabled = false });
+                l.Add(new MItem { Key = "none", Glyph = "\uE895", Label = "Looking for networks…", Enabled = false });
             foreach (var n in w.Networks)
             {
                 bool connected = n.Ssid == w.ConnectedSsid;
@@ -1195,7 +1426,7 @@ public sealed class Overlay : Window
                 l.Add(new MItem
                 {
                     Key = "n:" + n.Ssid,
-                    Glyph = n.Bars switch { <= 1 => "", 2 => "", 3 => "", _ => "" },
+                    Glyph = n.Bars switch { <= 1 => "\uE872", 2 => "\uE873", 3 => "\uE874", _ => "\uE701" },
                     Label = n.Ssid,
                     Detail = st ?? (connected ? "Connected" : n.Secured ? "Secured" : "Open"),
                     DetailBrush = st == null && connected ? Ui.Green : null,
@@ -1204,7 +1435,7 @@ public sealed class Overlay : Window
                 });
             }
         }
-        l.Add(new MItem { Key = "more", Glyph = "", Label = "More Wi-Fi settings", A = () => { Dismiss(false); Shell("ms-settings:network-wifi"); } });
+        l.Add(new MItem { Key = "more", Glyph = "\uE713", Label = "More Wi-Fi settings", A = () => { Dismiss(false); Shell("ms-settings:network-wifi"); } });
         return l;
     }
 
@@ -1244,14 +1475,16 @@ public sealed class Overlay : Window
         if (_menu?.Kind == kind && !_menuRefresh.IsEnabled) _menuRefresh.Start();
     }
 
-    void OpenMenu(DropMenu m)
+    /// <param name="instant">Swap in place, with no way out for the old menu or way in for this one (the bumpers moving
+    /// between tiles with a menu open).</param>
+    void OpenMenu(DropMenu m, bool instant = false)
     {
-        CloseMenu(animate: false);
+        CloseMenu(animate: !instant); // a menu opening from another one's row: the old one goes as this one comes
         _menu = m;
         _menuFocus = -1;
         _menuTouched = false;
 
-        var header = new Grid { Margin = new Thickness(10, 4, 10, 8) };
+        var header = new Grid { Margin = new Thickness(10, 8, 10, 12) };
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         var title = Ui.Text(m.Title, 16, Ui.Fg, FontWeights.SemiBold);
@@ -1259,7 +1492,7 @@ public sealed class Overlay : Window
         header.Children.Add(title);
         var statusRow = H();
         statusRow.VerticalAlignment = VerticalAlignment.Center;
-        var spin = Ui.Glyph("", 12, Ui.Fg2);
+        var spin = Ui.Glyph("\uE72C", 12, Ui.Fg2);
         var rot = new RotateTransform();
         spin.RenderTransform = rot;
         spin.RenderTransformOrigin = new Point(0.5, 0.5);
@@ -1282,21 +1515,28 @@ public sealed class Overlay : Window
         stack.Children.Add(new Border { Height = 1, Background = Ui.B(0x1FFFFFFF), Margin = new Thickness(4, 0, 4, 6) });
         stack.Children.Add(scroll);
 
-        var shift = new TranslateTransform(0, -10);
+        // Springs out of its tile from 80% as it fades in (MenuMotion; PositionMenu sets the scale origin).
+        double from = instant ? 1 : MenuMotion.ScaleIn;
+        var scale = new ScaleTransform(from, from);
+        _menuScale = scale;
         _menuView = new Border
         {
-            Width = m.Width, CornerRadius = new CornerRadius(16), Padding = new Thickness(8, 8, 8, 10),
+            // Rows keep a 1px margin below them, so 7 + 1 matches the 8px at the sides.
+            Width = m.Width, CornerRadius = new CornerRadius(16), Padding = new Thickness(8, 8, 8, 7),
             Background = Ui.B(0xF7232426),
             BorderBrush = Ui.Stroke, BorderThickness = new Thickness(1),
             Effect = new DropShadowEffect { BlurRadius = 36, ShadowDepth = 8, Opacity = 0.55, Color = Colors.Black, Direction = 270 },
-            Child = stack, RenderTransform = shift, Opacity = 0,
+            Child = stack, RenderTransform = scale, Opacity = instant ? 1 : 0,
         };
         _menuView.MouseLeftButtonDown += (_, e) => e.Handled = true;
         _layer.Children.Add(_menuView);
         RenderMenuItems(false);
         PositionMenu();
-        Ui.Anim(_menuView, OpacityProperty, 1, 140);
-        Ui.Anim(shift, TranslateTransform.YProperty, 0, 180);
+        if (instant) return;
+        _menuView.BeginAnimation(OpacityProperty, Ui.Anim(1, MenuMotion.FadeIn, Bezier.EaseOut, from: 0));
+        var grow = Ui.Anim(1, MenuMotion.Grow.Duration, MenuMotion.Grow, from: MenuMotion.ScaleIn);
+        scale.BeginAnimation(ScaleTransform.ScaleXProperty, grow);
+        scale.BeginAnimation(ScaleTransform.ScaleYProperty, grow);
     }
 
     void RenderMenuItems(bool preserve)
@@ -1409,17 +1649,31 @@ public sealed class Overlay : Window
         }
     }
 
-    void PositionMenu()
+    /// <param name="animate">Slide along with a tile that is moving (Move left/right) instead of jumping.</param>
+    void PositionMenu(bool animate = false)
     {
         if (_menu == null || _menuView == null) return;
         var anchor = _items.FirstOrDefault(i => i.Key == _menu.AnchorKey) ?? Cur;
         if (anchor == null) return;
         _root.UpdateLayout();
-        var pt = anchor.Root.TranslatePoint(new Point(anchor.Root.ActualWidth / 2, 0), _layer);
-        double bottom = _shell.TranslatePoint(new Point(0, _shell.ActualHeight), _layer).Y;
+        // Use where the tile ends up (game tiles may still be sliding) and where the bar ends up (it slides in on open).
+        var pt = anchor.Group is 1 or 2
+            ? _games.TranslatePoint(new Point(anchor.Left + anchor.Root.Margin.Left + anchor.Root.ActualWidth / 2, 0), _layer)
+            : anchor.Root.TranslatePoint(new Point(anchor.Root.ActualWidth / 2, 0), _layer);
+        double slide = _shell.TranslatePoint(new Point(0, 0), _layer).Y - VisualTreeHelper.GetOffset(_shell).Y;
+        double bottom = _shell.TranslatePoint(new Point(0, _shell.ActualHeight), _layer).Y - slide;
         double left = Math.Clamp(pt.X - _menu.Width / 2, 16, Math.Max(16, _layer.ActualWidth - _menu.Width - 16));
-        Canvas.SetLeft(_menuView, left);
+        double was = Canvas.GetLeft(_menuView);
+        if (animate && !double.IsNaN(was)) Tween(_menuView, Canvas.LeftProperty, left, MoveTime, Bounce(left - was), TimeSpan.Zero);
+        else { _menuView.BeginAnimation(Canvas.LeftProperty, null); Canvas.SetLeft(_menuView, left); }
         Canvas.SetTop(_menuView, bottom + 12);
+        // Scale from the tile: its centre horizontally, the menu's top edge vertically, so it grows downwards and
+        // its top edge stays put (12px below the bar) even as the spring overshoots.
+        if (_menuScale != null)
+        {
+            _menuScale.CenterX = Math.Clamp(pt.X - left, 0, _menu.Width);
+            _menuScale.CenterY = 0;
+        }
     }
 
     void CloseMenu(bool animate = true)
@@ -1431,15 +1685,25 @@ public sealed class Overlay : Window
         _rows.Clear();
         _menuFocus = -1;
         var view = _menuView;
+        var scale = _menuScale;
         _menuView = null;
+        _menuScale = null;
         _menuList = null;
         if (view != null)
         {
             if (animate)
             {
-                var a = new DoubleAnimation(0, TimeSpan.FromMilliseconds(100));
-                a.Completed += (_, _) => _layer.Children.Remove(view);
-                view.BeginAnimation(OpacityProperty, a);
+                // Back into its tile: from wherever it had got to, shrinks to 88% about the point it grew from as it fades.
+                view.IsHitTestVisible = false;
+                var fade = Ui.Anim(0, MenuMotion.Out, Bezier.EaseIn);
+                fade.Completed += (_, _) => _layer.Children.Remove(view);
+                view.BeginAnimation(OpacityProperty, fade);
+                if (scale != null)
+                {
+                    var shrink = Ui.Anim(MenuMotion.ScaleOut, MenuMotion.Out, Bezier.EaseIn);
+                    scale.BeginAnimation(ScaleTransform.ScaleXProperty, shrink);
+                    scale.BeginAnimation(ScaleTransform.ScaleYProperty, shrink);
+                }
             }
             else _layer.Children.Remove(view);
         }
@@ -1481,6 +1745,23 @@ public sealed class Overlay : Window
             case PadButton.Menu:
                 CloseMenu();
                 break;
+            case PadButton.LB:
+            case PadButton.RB:
+            {
+                // Step to the previous/next tile that has a menu and show its menu in place of this one, at once:
+                // browsing with a menu open doesn't play the way out and back in, only closing it does.
+                int step = b == PadButton.LB ? -1 : 1;
+                int at = _items.FindIndex(x => x.Key == m.AnchorKey);
+                if (at < 0) at = _focus;
+                for (int i = at + step; i >= 0 && i < _items.Count; i += step)
+                {
+                    if (!HasMenu(_items[i])) continue;
+                    SetFocus(i);
+                    Options(_items[i], instant: true);
+                    break;
+                }
+                break;
+            }
             case PadButton.Left:
             case PadButton.Right:
                 if (_menuFocus >= 0 && _menuFocus < m.Items.Count && m.Items[_menuFocus].Adjust is { } adjust)
@@ -1534,7 +1815,7 @@ public sealed class Overlay : Window
 
         p.View = new Border
         {
-            CornerRadius = new CornerRadius(18), Padding = new Thickness(22, 18, 22, 16),
+            CornerRadius = new CornerRadius(18), Padding = new Thickness(22, 18, 22, 22), // bottom matches the sides
             Background = Ui.B(0xFA232426),
             BorderBrush = Ui.Stroke, BorderThickness = new Thickness(1),
             Effect = new DropShadowEffect { BlurRadius = 40, ShadowDepth = 10, Opacity = 0.6, Color = Colors.Black, Direction = 270 },

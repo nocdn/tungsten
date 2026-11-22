@@ -11,9 +11,16 @@ games that run as administrator.
 - **Replaces the Windows controller bar.** Tungsten turns off Game Bar's "open with controller button"
   setting and keeps it off, then takes over the Home button itself.
 - **Your games.** Pin games (`.exe`, shortcuts, or Steam `.url` files) with the **+** tile. Steam games
-  get their library art. A glowing dot marks games that are running.
-- **Options per game.** Press **Menu** on a game to resume, minimize, play, reorder, show the file, unpin,
-  close or force quit it.
+  get their library art. Running games move to their own section at the start of the games, behind
+  a divider, and slide back when they close.
+- **Options per game.** Press **Menu** on a game to resume, minimize, play, move it to the other monitor,
+  reorder it within its section, show the file, unpin, close or force quit it. Moving to the other
+  monitor works on running games in windowed or borderless mode; with more than two monitors it goes
+  to the next one along. Some games keep themselves on the monitor chosen in their own settings
+  (GTA V puts itself back whenever it has focus): Tungsten notices, tells you to change it in the
+  game (for GTA V, Settings > Graphics > Output Monitor), and marks the option "Set in game".
+- **Menus** spring open out of their tile and fade, and shrink back into it as they close, with the
+  motion of Rise's tab hover cards (a 0.18 s spring from 80% with a 0.3 bounce; out to 88% in 83 ms).
 - **Minimize game.** Minimizes whatever you're playing into its tile. Select the tile to jump back in.
 - **Blackout.** The button between Minimize and Settings covers every monitor in opaque black and
   hides the cursor. Press **Y** anywhere in the open bar to activate it, or select the button.
@@ -38,7 +45,8 @@ games that run as administrator.
 | --- | --- |
 | Home / Xbox, or **Win+Esc** on the keyboard | Open or close Tungsten |
 | D-pad / left stick | Move |
-| LB / RB | Jump between the left actions, the games and the right actions |
+| LB / RB | Jump between the left actions, the running games, the other games and the right actions |
+| LB / RB (menu open) | Switch straight to the menu of the previous / next tile that has one |
 | A | Select |
 | Y (bar open) | Black out all monitors |
 | Home / Xbox or Y (blackout active) | End blackout |

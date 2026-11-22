@@ -42,6 +42,14 @@ static class Ui
         target.BeginAnimation(dp, a);
     }
 
+    /// <summary>A DoubleAnimation to <paramref name="to"/> (from the current value unless <paramref name="from"/> is given).</summary>
+    public static DoubleAnimation Anim(double to, Duration time, IEasingFunction ease, double? from = null)
+    {
+        var a = new DoubleAnimation { To = to, Duration = time, EasingFunction = ease };
+        if (from.HasValue) a.From = from;
+        return a;
+    }
+
     /// <summary>Controller button badge in Xbox colours.</summary>
     public static FrameworkElement Badge(string btn)
     {
@@ -77,5 +85,90 @@ static class Ui
         t.Margin = new Thickness(6, 0, 0, 0);
         sp.Children.Add(t);
         return sp;
+    }
+}
+
+/// <summary>
+/// How a menu comes and goes: the motion of the hover cards beside Rise's tabs (its Google Chat, Gmail and Calendar cards;
+/// <c>CardMotion.swift</c>, its default "Spring 0.18 s" preset). In: a spring from 80% (0.18 s response, 0.3 bounce)
+/// with a 0.12 s ease-out fade. Out: an ease-in to 88% while it fades, both over 0.12 s × 0.18 / 0.26 ≈ 83 ms.
+/// No slide: it only scales, about the point it grows from.
+/// </summary>
+static class MenuMotion
+{
+    public const double ScaleIn = 0.8, ScaleOut = 0.88;
+    public static readonly Spring Grow = new(response: 0.18, bounce: 0.3);
+    public static readonly Duration FadeIn = TimeSpan.FromSeconds(0.12);
+    public static readonly Duration Out = TimeSpan.FromSeconds(0.12 * 0.18 / 0.26);
+}
+
+/// <summary>
+/// Core Animation's spring as <c>CASpringAnimation(perceptualDuration:bounce:)</c> makes it: unit mass, stiffness
+/// (2π / response)², a damping ratio of 1 − bounce, starting at rest. Played over <see cref="Duration"/>, its settling
+/// time, so a DoubleAnimation with that duration follows the spring in real time.
+/// </summary>
+sealed class Spring : IEasingFunction
+{
+    readonly double _w0, _zeta, _wd, _seconds;
+    public readonly Duration Duration;
+
+    public Spring(double response, double bounce)
+    {
+        _w0 = 2 * Math.PI / response;
+        _zeta = Math.Clamp(1 - bounce, 0.01, 1);
+        _wd = _w0 * Math.Sqrt(1 - _zeta * _zeta);
+        // Settled once it stays within 0.1% of the way there.
+        double last = 0;
+        for (double t = 0; t < 10 * response; t += 0.0005)
+            if (Math.Abs(1 - At(t)) > 0.001) last = t;
+        _seconds = last + 0.0005;
+        Duration = TimeSpan.FromSeconds(_seconds);
+    }
+
+    /// <summary>How far along it is (0 → 1, overshooting on the way) after <paramref name="t"/> seconds.</summary>
+    public double At(double t)
+    {
+        double decay = Math.Exp(-_zeta * _w0 * t);
+        return _wd < 1e-9
+            ? 1 - decay * (1 + _w0 * t)
+            : 1 - decay * (Math.Cos(_wd * t) + _zeta * _w0 / _wd * Math.Sin(_wd * t));
+    }
+
+    public double Ease(double normalizedTime) => normalizedTime >= 1 ? 1 : At(normalizedTime * _seconds);
+}
+
+/// <summary>A cubic Bézier timing curve, like CSS's cubic-bezier() and CAMediaTimingFunction.</summary>
+sealed class Bezier : IEasingFunction
+{
+    /// <summary>Core Animation's named curves.</summary>
+    public static readonly Bezier EaseIn = new(0.42, 0, 1, 1), EaseOut = new(0, 0, 0.58, 1);
+
+    readonly double _x1, _y1, _x2, _y2;
+    public Bezier(double x1, double y1, double x2, double y2) => (_x1, _y1, _x2, _y2) = (x1, y1, x2, y2);
+
+    static double Curve(double u, double p1, double p2) => 3 * (1 - u) * (1 - u) * u * p1 + 3 * (1 - u) * u * u * p2 + u * u * u;
+    static double Slope(double u, double p1, double p2) => 3 * (1 - u) * (1 - u) * p1 + 6 * (1 - u) * u * (p2 - p1) + 3 * u * u * (1 - p2);
+
+    public double Ease(double t)
+    {
+        if (t <= 0) return 0;
+        if (t >= 1) return 1;
+        // Find where the curve is at time t (x only ever grows): Newton's method, then bisection if that stalls.
+        double u = t;
+        for (int i = 0; i < 8; i++)
+        {
+            double err = Curve(u, _x1, _x2) - t, d = Slope(u, _x1, _x2);
+            if (Math.Abs(err) < 1e-7) return Curve(u, _y1, _y2);
+            if (Math.Abs(d) < 1e-6) break;
+            u = Math.Clamp(u - err / d, 0, 1);
+        }
+        double lo = 0, hi = 1;
+        u = t;
+        for (int i = 0; i < 40; i++)
+        {
+            if (Curve(u, _x1, _x2) < t) lo = u; else hi = u;
+            u = (lo + hi) / 2;
+        }
+        return Curve(u, _y1, _y2);
     }
 }
