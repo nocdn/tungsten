@@ -178,12 +178,17 @@ public sealed class Hub
     Hotkey? _hotkey;
     TestWindow? _test;
     int _blackoutRequest;
+    internal bool MouseMode { get; private set; }
 
     public Hub(Application app)
     {
         _app = app;
         Blackout = new BlackoutService(app.Dispatcher);
-        Blackout.Ended += () => Pad.Blackout = false;
+        Blackout.Ended += () =>
+        {
+            Pad.Blackout = false;
+            if (MouseMode) Overlay.RestoreMouseModeBar();
+        };
     }
 
     public void Start(bool show)
@@ -196,6 +201,7 @@ public sealed class Hub
         Overlay = new Overlay(this);
         Pad = new Gamepad(_app.Dispatcher);
         Pad.Pressed += b => Overlay.OnPad(b);
+        _app.Exit += (_, _) => Pad.Dispose();
         Pad.Start();
 
         _guard = new DispatcherTimer { Interval = TimeSpan.FromSeconds(20) };
@@ -234,6 +240,17 @@ public sealed class Hub
 
     public void StopBlackout() { _blackoutRequest++; Blackout.Stop(); }
 
+    internal void SetMouseMode(bool enabled, bool reopenBar = false)
+    {
+        MouseMode = enabled;
+        UpdateMouseMode();
+        if (MouseMode) Overlay.Dismiss(true);
+        else if (reopenBar) Overlay.Open();
+        else Overlay.HideMouseModeBar();
+    }
+
+    internal void UpdateMouseMode() => Pad.MouseEnabled = MouseMode && Overlay.MouseModeReady && _test == null;
+
     public bool TestActive => _test != null && _test.IsActive;
 
     public void ShowTest()
@@ -241,7 +258,12 @@ public sealed class Hub
         if (_test == null)
         {
             _test = new TestWindow(this);
-            _test.Closed += (_, _) => _test = null;
+            UpdateMouseMode();
+            _test.Closed += (_, _) =>
+            {
+                _test = null;
+                UpdateMouseMode();
+            };
             _test.Show();
         }
         _test.Activate();

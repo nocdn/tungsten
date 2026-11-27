@@ -33,9 +33,10 @@ public sealed class Gamepad : IDisposable
     readonly Thread _thread;
     volatile bool _run = true;
 
-    /// <summary>When false only the Guide button is dispatched (overlay hidden, game has the pad).</summary>
+    /// <summary>Dispatch navigation buttons while the overlay is open.</summary>
     public volatile bool Navigation;
     public volatile bool Blackout;
+    internal volatile bool MouseEnabled;
     public event Action<PadButton>? Pressed;
 
     public readonly XState[] Latest = new XState[4];
@@ -48,7 +49,11 @@ public sealed class Gamepad : IDisposable
     }
 
     public void Start() => _thread.Start();
-    public void Dispose() => _run = false;
+    public void Dispose()
+    {
+        _run = false;
+        if (_thread.IsAlive) _thread.Join();
+    }
 
     public bool TryGetState(out int slot, out XState state)
     {
@@ -70,6 +75,13 @@ public sealed class Gamepad : IDisposable
 
     void Loop()
     {
+        var mouse = new ControllerMouse();
+        try { Poll(mouse); }
+        finally { mouse.Suspend(); }
+    }
+
+    void Poll(ControllerMouse mouse)
+    {
         const int n = 15;
         var nextProbe = new long[4];
         var wasDown = new bool[n];
@@ -79,6 +91,7 @@ public sealed class Gamepad : IDisposable
         // Stick hysteresis state: -1, 0, +1 per axis (LX, LY, RX, RY)
         var axis = new int[4];
         var sw = Stopwatch.StartNew();
+        long previousSample = 0;
 
         while (_run)
         {
@@ -107,6 +120,14 @@ public sealed class Gamepad : IDisposable
                     nextProbe[i] = now + 1000;
                 }
             }
+
+            long sample = sw.ElapsedTicks;
+            if (MouseEnabled && !Navigation && !Blackout && (buttons & Guide) == 0 &&
+                TryGetState(out int slot, out var mouseState))
+                mouse.Update(slot, mouseState.Pad, (sample - previousSample) / (double)Stopwatch.Frequency);
+            else
+                mouse.Suspend();
+            previousSample = sample;
 
             short[] vals = { lx, ly, rx, ry };
             for (int a = 0; a < 4; a++)
@@ -156,7 +177,8 @@ public sealed class Gamepad : IDisposable
 
     void Fire(PadButton b)
     {
-        if (!Navigation && b != PadButton.Guide && !(Blackout && b == PadButton.Y)) return;
+        if (!Navigation && b is not (PadButton.Guide or PadButton.View) &&
+            !(Blackout && b == PadButton.Y)) return;
         _ui.BeginInvoke(new Action(() =>
         {
             try { Pressed?.Invoke(b); }

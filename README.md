@@ -38,6 +38,12 @@ games that run as administrator.
   for playback and communications; apps set to a specific device may need their own output changed.
 - **Settings.** Close or force quit the current game, start with Windows, admin mode, a controller
   test screen, and quit.
+- **Mouse Mode.** Press **View (−)** with the bar open or choose **Start Mouse Mode** in Settings.
+  The bar shrinks to **Mouse mode**. Point at it to reveal the controls and click it or press
+  **A** to turn Mouse Mode off and reopen the full bar. The left stick moves the pointer and the
+  right stick scrolls on both axes. **A** left-clicks and can be held to drag, **B** right-clicks,
+  and holding **X** holds **Ctrl+Windows**. **View (−)** or **Stop Mouse Mode** in Settings also
+  turns the mode off.
 
 ## Controls
 

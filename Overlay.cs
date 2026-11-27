@@ -118,7 +118,9 @@ public sealed class Overlay : Window
     IntPtr _hwnd;
 
     readonly Grid _root = new();
+    readonly Border _backdrop = new();
     readonly Border _shell = new();
+    readonly GuideChrome _chrome;
     readonly TranslateTransform _shellShift = new();
     readonly StackPanel _left = H(), _right = H();
     /// <summary>Game tiles are placed by hand so they can slide between the running and other sections.</summary>
@@ -160,12 +162,14 @@ public sealed class Overlay : Window
     WinInfo? _current;
     DateTime _openedAt;
     bool _modal;
+    int _mouseButtonsPressedHere;
     int _closeToken;
     readonly HashSet<IntPtr> _hubMinimized = new();
     readonly Dictionary<string, ResolvedGame> _resolved = new();
     readonly Dictionary<string, (BitmapSource? icon, Color accent)> _exeCache = new(StringComparer.OrdinalIgnoreCase);
 
     public bool IsOpen { get; private set; }
+    internal bool MouseModeReady { get; private set; }
 
     static StackPanel H() => new() { Orientation = Orientation.Horizontal };
 
@@ -188,6 +192,10 @@ public sealed class Overlay : Window
         UseLayoutRounding = true;
         Content = _root;
 
+        _chrome = new GuideChrome(_shell, () => _hub.SetMouseMode(false, reopenBar: true))
+        {
+            RenderTransform = _shellShift,
+        };
         BuildChrome();
 
         SourceInitialized += (_, _) =>
@@ -195,11 +203,20 @@ public sealed class Overlay : Window
             _hwnd = new WindowInteropHelper(this).Handle;
             long ex = Native.GetWindowLongPtr(_hwnd, Native.GWL_EXSTYLE).ToInt64();
             Native.SetWindowLongPtr(_hwnd, Native.GWL_EXSTYLE, new IntPtr(ex | Native.WS_EX_TOOLWINDOW));
+            HwndSource.FromHwnd(_hwnd)?.AddHook(HandleWindowMessage);
         };
         PreviewKeyDown += OnKey;
         PreviewTextInput += OnText;
+        PreviewMouseDown += (_, e) => _mouseButtonsPressedHere |= 1 << (int)e.ChangedButton;
+        PreviewMouseUp += (_, e) =>
+        {
+            int button = 1 << (int)e.ChangedButton;
+            // A release from an outside drag can arrive after Mouse Mode hands control back to the bar.
+            if ((_mouseButtonsPressedHere & button) == 0) e.Handled = true;
+            _mouseButtonsPressedHere &= ~button;
+        };
         Deactivated += OnDeactivated;
-        _root.MouseLeftButtonDown += (_, e) => { if (e.OriginalSource == _root) Dismiss(true); };
+        _backdrop.MouseLeftButtonDown += (_, _) => Dismiss(true);
         _tick.Tick += (_, _) => Tick();
         _menuRefresh.Tick += (_, _) => { _menuRefresh.Stop(); if (_menu != null) RenderMenuItems(true); };
         _toastTimer.Tick += (_, _) => { _toastTimer.Stop(); Ui.Anim(_toast, OpacityProperty, 0, 250); };
@@ -214,7 +231,7 @@ public sealed class Overlay : Window
 
     void BuildChrome()
     {
-        _root.Background = new LinearGradientBrush(new GradientStopCollection
+        _backdrop.Background = new LinearGradientBrush(new GradientStopCollection
         {
             new(Color.FromArgb(0xB0, 0, 0, 0), 0),
             new(Color.FromArgb(0x60, 0, 0, 0), 0.35),
@@ -243,18 +260,11 @@ public sealed class Overlay : Window
         row.Children.Add(_right);
 
         _shell.Child = row;
-        _shell.CornerRadius = new CornerRadius(22);
         _shell.Padding = new Thickness(8, 0, 8, 0);
-        _shell.Background = Ui.B(0xF4202123);
-        _shell.BorderBrush = Ui.Stroke;
         _shell.BorderThickness = new Thickness(1);
-        _shell.Effect = new DropShadowEffect { BlurRadius = 48, ShadowDepth = 10, Opacity = 0.6, Color = Colors.Black, Direction = 270 };
-        _shell.HorizontalAlignment = HorizontalAlignment.Center;
-        _shell.VerticalAlignment = VerticalAlignment.Top;
-        _shell.Margin = new Thickness(0, 52, 0, 0);
         _shell.LayoutTransform = new ScaleTransform(0.75, 0.75); // whole bar at 75%
-        _shell.RenderTransform = _shellShift;
-        _root.Children.Add(_shell);
+        _root.Children.Add(_backdrop);
+        _root.Children.Add(_chrome);
         _root.Children.Add(_layer);
 
         _toast.Child = _toastText;
@@ -294,8 +304,12 @@ public sealed class Overlay : Window
         if (IsOpen) return;
         try
         {
-            _prevFg = Native.GetForegroundWindow();
-            if (_prevFg == _hwnd) _prevFg = IntPtr.Zero;
+            bool fromCompact = IsVisible && _chrome.Compact;
+            MouseModeReady = false;
+            _hub.UpdateMouseMode();
+            var foreground = Native.GetForegroundWindow();
+            if (foreground != _hwnd || !fromCompact)
+                _prevFg = foreground == _hwnd ? IntPtr.Zero : foreground;
             _prevWasShown = _prevFg != IntPtr.Zero && !Native.IsIconic(_prevFg);
             _current = Native.IsCandidate(_prevFg) ? Native.Describe(_prevFg) : null;
             if (_current != null && _current.Pid == (uint)Environment.ProcessId) _current = null;
@@ -310,21 +324,33 @@ public sealed class Overlay : Window
 
             IsOpen = true;
             _modal = false;
+            _mouseButtonsPressedHere = 0;
             _openedAt = DateTime.UtcNow;
             _closeToken++;
 
-            var m = Native.MonitorRect(_prevFg);
-            _root.BeginAnimation(OpacityProperty, null);
-            _root.Opacity = 0;
+            var m = Native.MonitorRect(fromCompact ? _hwnd : _prevFg);
+            SetNoActivate(false);
+            _hub.Pad.Navigation = true;
+            _toast.Visibility = Visibility.Visible;
+            if (!fromCompact)
+            {
+                _chrome.Present(compact: false, animate: false);
+                SetBackdrop(1);
+                _root.BeginAnimation(OpacityProperty, null);
+                _root.Opacity = 0;
+            }
             Show();
             Native.SetWindowPos(_hwnd, Native.HWND_TOPMOST, m.Left, m.Top, m.Width, m.Height, Native.SWP_SHOWWINDOW);
             Native.ForceForeground(_hwnd);
             Activate();
             Focus();
 
-            Ui.Anim(_root, OpacityProperty, 1, 140, 0);
-            Ui.Anim(_shellShift, TranslateTransform.YProperty, 0, 260, -34);
-            _hub.Pad.Navigation = true;
+            if (fromCompact) MorphBar(compact: false);
+            else
+            {
+                Ui.Anim(_root, OpacityProperty, 1, 140, 0);
+                Ui.Anim(_shellShift, TranslateTransform.YProperty, 0, 260, -34);
+            }
             _tick.Start();
             EnsureFocus(_closeToken);
             if (_current != null)
@@ -357,6 +383,7 @@ public sealed class Overlay : Window
             Program.Log("Overlay could not take focus from a fullscreen game - minimizing it so the guide is visible");
             Native.ShowWindowAsync(fg, Native.SW_MINIMIZE);
             await Task.Delay(250);
+            if (!IsOpen || token != _closeToken || _modal) return;
             Native.MakeTopmost(_hwnd);
             Native.ForceForeground(_hwnd);
         }
@@ -372,6 +399,17 @@ public sealed class Overlay : Window
         _pad = null;
         CloseMenu(animate: false);
         _layer.Children.Clear();
+        int token = ++_closeToken;
+        bool compact = _hub.MouseMode && !_hub.Pad.Blackout;
+        if (compact)
+        {
+            SetNoActivate(true);
+            _toast.Visibility = Visibility.Hidden;
+            _toastTimer.Stop();
+            _toast.BeginAnimation(OpacityProperty, null);
+            _toast.Opacity = 0;
+            MorphBar(compact: true);
+        }
 
         if (restoreFocus && _prevFg != IntPtr.Zero && Native.IsWindow(_prevFg))
         {
@@ -380,11 +418,93 @@ public sealed class Overlay : Window
             else if (_prevWasShown) RestoreAndFocus(_prevFg);
         }
 
-        int token = ++_closeToken;
+        if (compact) return;
         var a = new DoubleAnimation(0, TimeSpan.FromMilliseconds(110));
         a.Completed += (_, _) => { if (token == _closeToken && !IsOpen) Hide(); };
         _root.BeginAnimation(OpacityProperty, a);
         Ui.Anim(_shellShift, TranslateTransform.YProperty, -20, 110);
+    }
+
+    void MorphBar(bool compact)
+    {
+        bool animate = SystemParameters.ClientAreaAnimation;
+        _root.UpdateLayout();
+        _chrome.Present(compact, animate);
+        _backdrop.IsHitTestVisible = !compact;
+        double opacity = compact ? 0 : 1;
+        if (!animate)
+        {
+            SetBackdrop(opacity);
+            _shellShift.BeginAnimation(TranslateTransform.YProperty, null);
+            _shellShift.Y = 0;
+            if (compact) CompactReady();
+            return;
+        }
+
+        var spring = BarMotion.Shape;
+        var dim = Ui.Anim(opacity, spring.Duration, spring, _backdrop.Opacity);
+        int token = _closeToken;
+        if (compact)
+            dim.Completed += (_, _) => { if (token == _closeToken && !IsOpen) CompactReady(); };
+        _backdrop.BeginAnimation(OpacityProperty, dim);
+        _shellShift.BeginAnimation(TranslateTransform.YProperty, Ui.Anim(0, spring.Duration, spring, _shellShift.Y));
+    }
+
+    void CompactReady()
+    {
+        _chrome.EnableHover();
+        MouseModeReady = true;
+        _hub.UpdateMouseMode();
+    }
+
+    internal void HideMouseModeBar()
+    {
+        if (IsOpen || !_chrome.Compact) return;
+        ++_closeToken;
+        MouseModeReady = false;
+        _chrome.Present(compact: false, animate: false);
+        Hide();
+    }
+
+    // Blackout hides the whole guide. Restore the compact bar when it ends, without taking focus.
+    internal void RestoreMouseModeBar()
+    {
+        if (IsOpen) return;
+        ++_closeToken;
+        _root.BeginAnimation(OpacityProperty, null);
+        _root.Opacity = 1;
+        _shellShift.BeginAnimation(TranslateTransform.YProperty, null);
+        _shellShift.Y = 0;
+        _toast.Visibility = Visibility.Hidden;
+        SetBackdrop(0);
+        _chrome.Present(compact: true, animate: false);
+        SetNoActivate(true);
+        Show();
+        Native.MakeTopmost(_hwnd);
+        CompactReady();
+    }
+
+    void SetBackdrop(double opacity)
+    {
+        _backdrop.BeginAnimation(OpacityProperty, null);
+        _backdrop.Opacity = opacity;
+        _backdrop.IsHitTestVisible = opacity > 0;
+    }
+
+    void SetNoActivate(bool noActivate)
+    {
+        ShowActivated = !noActivate;
+        long style = Native.GetWindowLongPtr(_hwnd, Native.GWL_EXSTYLE).ToInt64();
+        Native.SetWindowLongPtr(_hwnd, Native.GWL_EXSTYLE,
+            new IntPtr(noActivate ? style | Native.WS_EX_NOACTIVATE : style & ~Native.WS_EX_NOACTIVATE));
+    }
+
+    IntPtr HandleWindowMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        const int MouseActivate = 0x0021, NoActivate = 3;
+        if (message != MouseActivate || IsOpen || !_chrome.Compact) return IntPtr.Zero;
+        handled = true;
+        return new IntPtr(NoActivate);
     }
 
     bool _prevWasShown;
@@ -439,7 +559,14 @@ public sealed class Overlay : Window
 
     void Nav(PadButton b)
     {
-        if (!IsOpen || _modal) return;
+        if (_modal) return;
+        if (b == PadButton.View && (_hub.MouseMode || (IsOpen && _pad == null)))
+        {
+            _hub.SetMouseMode(!_hub.MouseMode);
+            if (_menu?.Kind == "settings") RenderMenuItems(true);
+            return;
+        }
+        if (!IsOpen) return;
         if (_pad != null) { PadInput(b); return; }
         if (_menu != null) { MenuInput(b); return; }
         BarInput(b);
@@ -1174,6 +1301,7 @@ public sealed class Overlay : Window
             var c = _hub.Config;
             return new List<MItem>
             {
+                new() { Key = "mouse", Glyph = "\uE962", Label = _hub.MouseMode ? "Stop Mouse Mode" : "Start Mouse Mode", KeepOpen = true, A = () => _hub.SetMouseMode(!_hub.MouseMode) },
                 new() { Key = "close", Glyph = "\uE711", Label = cur != null ? $"Close {cn}" : "Close game", Enabled = cur != null, A = () => CloseApp(cur!, cn, false) },
                 new() { Key = "kill", Glyph = "\uE7BA", Label = cur != null ? $"Force quit {cn}" : "Force quit game", Enabled = cur != null, A = () => CloseApp(cur!, cn, true) },
                 new() { Key = "h", Header = true, Label = "Tungsten" },
@@ -1650,6 +1778,8 @@ public sealed class Overlay : Window
     }
 
     /// <param name="animate">Slide along with a tile that is moving (Move left/right) instead of jumping.</param>
+    double FullBarBottom() => _chrome.TranslatePoint(new Point(0, _chrome.FullHeight), _layer).Y - _shellShift.Y;
+
     void PositionMenu(bool animate = false)
     {
         if (_menu == null || _menuView == null) return;
@@ -1660,8 +1790,7 @@ public sealed class Overlay : Window
         var pt = anchor.Group is 1 or 2
             ? _games.TranslatePoint(new Point(anchor.Left + anchor.Root.Margin.Left + anchor.Root.ActualWidth / 2, 0), _layer)
             : anchor.Root.TranslatePoint(new Point(anchor.Root.ActualWidth / 2, 0), _layer);
-        double slide = _shell.TranslatePoint(new Point(0, 0), _layer).Y - VisualTreeHelper.GetOffset(_shell).Y;
-        double bottom = _shell.TranslatePoint(new Point(0, _shell.ActualHeight), _layer).Y - slide;
+        double bottom = FullBarBottom();
         double left = Math.Clamp(pt.X - _menu.Width / 2, 16, Math.Max(16, _layer.ActualWidth - _menu.Width - 16));
         double was = Canvas.GetLeft(_menuView);
         if (animate && !double.IsNaN(was)) Tween(_menuView, Canvas.LeftProperty, left, MoveTime, Bounce(left - was), TimeSpan.Zero);
@@ -1827,7 +1956,7 @@ public sealed class Overlay : Window
         BuildPadKeys();
         UpdatePadField();
         _root.UpdateLayout();
-        double bottom = _shell.TranslatePoint(new Point(0, _shell.ActualHeight), _layer).Y;
+        double bottom = FullBarBottom();
         Canvas.SetLeft(p.View, Math.Max(16, (_layer.ActualWidth - p.View.ActualWidth) / 2));
         Canvas.SetTop(p.View, bottom + 14);
         Ui.Anim(p.View, OpacityProperty, 1, 150);
